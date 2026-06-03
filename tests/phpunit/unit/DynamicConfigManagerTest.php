@@ -7,9 +7,9 @@ use MediaWikiUnitTestCase;
 use MWStake\MediaWiki\Component\DynamicConfig\DynamicConfigManager;
 use MWStake\MediaWiki\Component\DynamicConfig\IDynamicConfig;
 use MWStake\MediaWiki\Component\DynamicConfig\ILocalDynamicConfig;
-use ObjectCacheFactory;
 use Psr\Log\LoggerInterface;
-use Wikimedia\ObjectCache\EmptyBagOStuff;
+use Wikimedia\ObjectCache\HashBagOStuff;
+use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\Rdbms\DBConnRef;
 use Wikimedia\Rdbms\FakeResultWrapper;
 use Wikimedia\Rdbms\IConnectionProvider;
@@ -29,14 +29,14 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 	 */
 	public function testApply() {
 		$connectionProviderMock = $this->getConnectionProviderMock();
-		$objectCacheFactory = $this->getObjectCacheFactoryMock();
+		$wanCache = $this->getWANObjectCache();
 		$config1 = $this->getConfigMock();
 		$config1->expects( $this->once() )->method( 'apply' )->with( 'dummy' );
 		$currentWikiId = WikiMap::getCurrentWikiId();
 
 		$manager = new DynamicConfigManager(
 			$connectionProviderMock,
-			$objectCacheFactory,
+			$wanCache,
 			$this->getLoggerMock(),
 			[ $config1 ]
 		);
@@ -66,13 +66,13 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 	 */
 	public function testStore() {
 		$connectionProviderMock = $this->getConnectionProviderMock();
-		$objectCacheFactory = $this->getObjectCacheFactoryMock();
+		$wanCache = $this->getWANObjectCache();
 		$config = $this->getConfigMock();
 		$config->expects( $this->once() )->method( 'serialize' )->willReturn( 'dummy' );
 
 		$manager = new DynamicConfigManager(
 			$connectionProviderMock,
-			$objectCacheFactory,
+			$wanCache,
 			$this->getLoggerMock(),
 			[ $config ]
 		);
@@ -100,14 +100,14 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 	 */
 	public function testStoreLocal() {
 		$connectionProviderMock = $this->getConnectionProviderMock();
-		$objectCacheFactory = $this->getObjectCacheFactoryMock();
+		$wanCache = $this->getWANObjectCache();
 		$config = $this->getLocalConfigMock();
 		$config->expects( $this->once() )->method( 'serialize' )->willReturn( 'dummy' );
 		$currentWikiId = WikiMap::getCurrentWikiId();
 
 		$manager = new DynamicConfigManager(
 			$connectionProviderMock,
-			$objectCacheFactory,
+			$wanCache,
 			$this->getLoggerMock(),
 			[ $config ]
 		);
@@ -131,40 +131,153 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 	}
 
 	/**
+	 * @covers \MWStake\MediaWiki\Component\DynamicConfig\DynamicConfigManager::loadConfigs
+	 * @return void
+	 */
+	public function testActiveConfigsAreCachedAcrossRequests() {
+		$connectionProviderMock = $this->getConnectionProviderMock();
+		$dbMock = $connectionProviderMock->getPrimaryDatabase();
+		// Warm-up request, plus the one after the check key was created
+		$dbMock->newSelectQueryBuilder()->expects( $this->exactly( 2 ) )->method( 'fetchResultSet' );
+		$wanCache = $this->getWANObjectCache();
+		$now = 1700000000.0;
+		$wanCache->setMockTime( $now );
+
+		$this->warmUpCache( $connectionProviderMock, $wanCache, $now );
+		foreach ( [ 1, 2, 3 ] as $request ) {
+			$now += 60;
+			$config = $this->getConfigMock();
+			$config->expects( $this->once() )->method( 'apply' )->with( 'dummy' )->willReturn( true );
+			$manager = new DynamicConfigManager(
+				$connectionProviderMock, $wanCache, $this->getLoggerMock(), [ $config ]
+			);
+			$this->assertTrue( $manager->applyConfig( $config ) );
+		}
+	}
+
+	/**
+	 * @covers \MWStake\MediaWiki\Component\DynamicConfig\DynamicConfigManager::storeConfig
+	 * @covers \MWStake\MediaWiki\Component\DynamicConfig\DynamicConfigManager::clearConfig
+	 * @dataProvider provideWriteMethods
+	 * @param string $method
+	 * @return void
+	 */
+	public function testWritePurgesCachedActiveConfigs( string $method ) {
+		$connectionProviderMock = $this->getConnectionProviderMock();
+		$dbMock = $connectionProviderMock->getPrimaryDatabase();
+		$dbMock->method( 'onTransactionCommitOrIdle' )->willReturnCallback( static function ( $callback ) {
+			$callback();
+		} );
+		$dbMock->method( 'delete' )->willReturn( true );
+		// Two for the warm-up, one after the write
+		$dbMock->newSelectQueryBuilder()->expects( $this->exactly( 3 ) )->method( 'fetchResultSet' );
+		$wanCache = $this->getWANObjectCache();
+		$now = 1700000000.0;
+		$wanCache->setMockTime( $now );
+		$config = $this->getConfigMock();
+		$config->method( 'serialize' )->willReturn( 'dummy' );
+
+		$this->warmUpCache( $connectionProviderMock, $wanCache, $now );
+		$now += 60;
+		$manager = new DynamicConfigManager(
+			$connectionProviderMock, $wanCache, $this->getLoggerMock(), [ $config ]
+		);
+		if ( $method === 'storeConfig' ) {
+			$manager->storeConfig( $config );
+		} else {
+			$manager->clearConfig( 'config1' );
+		}
+
+		$now += 60;
+		$nextRequestManager = new DynamicConfigManager(
+			$connectionProviderMock, $wanCache, $this->getLoggerMock(), [ $config ]
+		);
+		$nextRequestManager->loadConfigs();
+	}
+
+	/**
+	 * Load the configs once, then again after the hold-off period, so the cache holds a value
+	 * that is valid for the full TTL. When the global check key does not exist yet, the value
+	 * stored along with its creation is not used after the hold-off period.
+	 *
+	 * @param IConnectionProvider $connectionProvider
+	 * @param WANObjectCache $wanCache
+	 * @param float &$now
+	 * @return void
+	 */
+	private function warmUpCache(
+		IConnectionProvider $connectionProvider, WANObjectCache $wanCache, float &$now
+	) {
+		foreach ( [ 1, 2 ] as $request ) {
+			$manager = new DynamicConfigManager(
+				$connectionProvider, $wanCache, $this->getLoggerMock(), [ $this->getConfigMock() ]
+			);
+			$manager->loadConfigs();
+			$now += 60;
+		}
+	}
+
+	/**
+	 * @return array
+	 */
+	public static function provideWriteMethods() {
+		return [
+			'store' => [ 'storeConfig' ],
+			'clear' => [ 'clearConfig' ],
+		];
+	}
+
+	/**
+	 * @covers \MWStake\MediaWiki\Component\DynamicConfig\DynamicConfigManager::loadConfigs
+	 * @return void
+	 */
+	public function testMissingTableIsNotCached() {
+		$connectionProviderMock = $this->getConnectionProviderMock( false );
+		$dbMock = $connectionProviderMock->getPrimaryDatabase();
+		$dbMock->expects( $this->exactly( 2 ) )->method( 'tableExists' );
+		$dbMock->expects( $this->never() )->method( 'newSelectQueryBuilder' );
+		$wanCache = $this->getWANObjectCache();
+
+		foreach ( [ 1, 2 ] as $request ) {
+			$config = $this->getConfigMock();
+			$config->expects( $this->never() )->method( 'apply' );
+			$manager = new DynamicConfigManager(
+				$connectionProviderMock, $wanCache, $this->getLoggerMock(), [ $config ]
+			);
+			$this->assertFalse( $manager->applyConfig( $config ) );
+		}
+	}
+
+	/**
+	 * @param bool $tableExists
 	 * @return IConnectionProvider&\PHPUnit\Framework\MockObject\MockObject
 	 */
-	public function getConnectionProviderMock() {
+	public function getConnectionProviderMock( bool $tableExists = true ) {
 		$mock = $this->getMockBuilder( IConnectionProvider::class )
 			->disableOriginalConstructor()
 			->getMock();
-		$mock->method( 'getPrimaryDatabase' )->willReturn( $this->getDatabaseMock() );
+		$mock->method( 'getPrimaryDatabase' )->willReturn( $this->getDatabaseMock( $tableExists ) );
 		$mock->method( 'getReplicaDatabase' )->willReturn( $this->getDatabaseMock() );
 
 		return $mock;
 	}
 
 	/**
-	 * @return ObjectCacheFactory&\PHPUnit\Framework\MockObject\MockObject
+	 * @return WANObjectCache
 	 */
-	public function getObjectCacheFactoryMock() {
-		$cache = new EmptyBagOStuff();
-
-		$objectCacheFactoryMock = $this->getMockBuilder( ObjectCacheFactory::class )
-			->disableOriginalConstructor()
-			->getMock();
-		$objectCacheFactoryMock->method( 'getLocalServerInstance' )->willReturn( $cache );
-
-		return $objectCacheFactoryMock;
+	public function getWANObjectCache() {
+		return new WANObjectCache( [ 'cache' => new HashBagOStuff() ] );
 	}
 
 	/**
+	 * @param bool $tableExists
 	 * @return DBConnRef&\PHPUnit\Framework\MockObject\MockObject
 	 */
-	public function getDatabaseMock() {
+	public function getDatabaseMock( bool $tableExists = true ) {
 		$mock = $this->getMockBuilder( DBConnRef::class )
 			->disableOriginalConstructor()
 			->getMock();
-		$mock->method( 'tableExists' )->willReturn( true );
+		$mock->method( 'tableExists' )->willReturn( $tableExists );
 		$mock->method( 'fieldExists' )->willReturn( true );
 		$mock->method( 'newSelectQueryBuilder' )->willReturn( $this->getSelectQueryBuilderMock() );
 
