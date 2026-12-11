@@ -146,7 +146,9 @@ class DynamicConfigManager {
 						->fields( [ 'mwdc_key', 'mwdc_serialized', 'mwdc_wiki_id' ] )
 						->where( [
 							'mwdc_is_active' => 1,
-							$dbr->makeList( [ 'mwdc_wiki_id' => $this->currentWikiId, 'mwdc_wiki_id IS NULL' ], LIST_OR )
+							$dbr->makeList( [
+								'mwdc_wiki_id' => $this->currentWikiId, 'mwdc_wiki_id IS NULL'
+							], LIST_OR )
 						] )
 						->caller( $fname )
 						->fetchResultSet();
