@@ -196,6 +196,31 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 	}
 
 	/**
+	 * @covers \MWStake\MediaWiki\Component\DynamicConfig\DynamicConfigManager::loadConfigs
+	 * @return void
+	 */
+	public function testLoadConfigsWhenTableDoesNotExist() {
+		$connectionProviderMock = $this->getConnectionProviderMock( false );
+		$wanCache = $this->getWANObjectCache();
+		$config = $this->getConfigMock();
+		$config->expects( $this->never() )->method( 'apply' );
+		$logger = $this->getLoggerMock();
+		$logger->expects( $this->once() )->method( 'warning' )->with(
+			$this->stringContains( 'DB error while fetching active configs:' )
+		);
+
+		$manager = new DynamicConfigManager(
+			$connectionProviderMock,
+			$wanCache,
+			$logger,
+			[ $config ]
+		);
+		$manager->loadConfigs();
+
+		$this->assertNull( $manager->retrieveRaw( $config ) );
+	}
+
+	/**
 	 * Load the configs once, then again after the hold-off period, so the cache holds a value
 	 * that is valid for the full TTL. When the global check key does not exist yet, the value
 	 * stored along with its creation is not used after the hold-off period.
@@ -225,27 +250,6 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 			'store' => [ 'storeConfig' ],
 			'clear' => [ 'clearConfig' ],
 		];
-	}
-
-	/**
-	 * @covers \MWStake\MediaWiki\Component\DynamicConfig\DynamicConfigManager::loadConfigs
-	 * @return void
-	 */
-	public function testMissingTableIsNotCached() {
-		$connectionProviderMock = $this->getConnectionProviderMock( false );
-		$dbMock = $connectionProviderMock->getPrimaryDatabase();
-		$dbMock->expects( $this->exactly( 2 ) )->method( 'tableExists' );
-		$dbMock->expects( $this->never() )->method( 'newSelectQueryBuilder' );
-		$wanCache = $this->getWANObjectCache();
-
-		foreach ( [ 1, 2 ] as $request ) {
-			$config = $this->getConfigMock();
-			$config->expects( $this->never() )->method( 'apply' );
-			$manager = new DynamicConfigManager(
-				$connectionProviderMock, $wanCache, $this->getLoggerMock(), [ $config ]
-			);
-			$this->assertFalse( $manager->applyConfig( $config ) );
-		}
 	}
 
 	/**
@@ -279,7 +283,13 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 			->getMock();
 		$mock->method( 'tableExists' )->willReturn( $tableExists );
 		$mock->method( 'fieldExists' )->willReturn( true );
-		$mock->method( 'newSelectQueryBuilder' )->willReturn( $this->getSelectQueryBuilderMock() );
+		if ( $tableExists ) {
+			$mock->method( 'newSelectQueryBuilder' )->willReturn( $this->getSelectQueryBuilderMock() );
+		} else {
+			$mock->method( 'newSelectQueryBuilder' )->willThrowException(
+				new \RuntimeException( 'Base table or view not found' )
+			);
+		}
 
 		return $mock;
 	}
