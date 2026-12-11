@@ -5,6 +5,7 @@ namespace MWStake\MediaWiki\Component\DynamicConfig;
 use DateTime;
 use MediaWiki\WikiMap\WikiMap;
 use Psr\Log\LoggerInterface;
+use Throwable;
 use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\Rdbms\DBConnRef;
 use Wikimedia\Rdbms\IconnectionProvider;
@@ -138,34 +139,30 @@ class DynamicConfigManager {
 				$data = [];
 				/** @var DBConnRef $dbr */
 				$dbr = $this->connectionProvider->getPrimaryDatabase();
-				// The schema checks only run on a cache miss. Do not cache the result of an
-				// incomplete schema, so the configs load as soon as `update.php` ran.
-				if ( !$dbr->tableExists( self::TABLE, $fname ) ) {
-					$ttl = WANObjectCache::TTL_UNCACHEABLE;
-					return $data;
-				}
-				if ( !$dbr->fieldExists( self::TABLE, 'mwdc_wiki_id', $fname ) ) {
-					$this->logger->error( 'Table ' . self::TABLE . ' does not have mwdc_wiki_id field' );
-					$ttl = WANObjectCache::TTL_UNCACHEABLE;
-					return $data;
-				}
 
-				$res = $dbr->newSelectQueryBuilder()
-					->table( self::TABLE )
-					->fields( [ 'mwdc_key', 'mwdc_serialized', 'mwdc_wiki_id' ] )
-					->where( [
-						'mwdc_is_active' => 1,
-						$dbr->makeList( [ 'mwdc_wiki_id' => $this->currentWikiId, 'mwdc_wiki_id IS NULL' ], LIST_OR )
-					] )
-					->caller( $fname )
-					->fetchResultSet();
+				try {
+					$res = $dbr->newSelectQueryBuilder()
+						->table( self::TABLE )
+						->fields( [ 'mwdc_key', 'mwdc_serialized', 'mwdc_wiki_id' ] )
+						->where( [
+							'mwdc_is_active' => 1,
+							$dbr->makeList( [
+								'mwdc_wiki_id' => $this->currentWikiId, 'mwdc_wiki_id IS NULL'
+							], LIST_OR )
+						] )
+						->caller( $fname )
+						->fetchResultSet();
 
-				foreach ( $res as $row ) {
-					$data[] = [
-						'key' => $row->mwdc_key,
-						'serialized' => $row->mwdc_serialized,
-						'wiki_id' => $row->mwdc_wiki_id,
-					];
+					foreach ( $res as $row ) {
+						$data[] = [
+							'key' => $row->mwdc_key,
+							'serialized' => $row->mwdc_serialized,
+							'wiki_id' => $row->mwdc_wiki_id,
+						];
+					}
+				} catch ( Throwable $e ) {
+					$this->logger->warning( 'DB error while fetching active configs: ' . $e->getMessage() );
+					$ttl = WANObjectCache::TTL_UNCACHEABLE;
 				}
 
 				return $data;
