@@ -4,21 +4,27 @@ namespace MWStake\MediaWiki\Component\DynamicConfig;
 
 use DateTime;
 use MediaWiki\WikiMap\WikiMap;
-use ObjectCacheFactory;
 use Psr\Log\LoggerInterface;
+use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\Rdbms\DBConnRef;
 use Wikimedia\Rdbms\IconnectionProvider;
 use Wikimedia\Rdbms\IDatabase;
 
 class DynamicConfigManager {
 	private const TABLE = 'mwstake_dynamic_config';
-	private const ACTIVE_CONFIGS_CACHE_KEY = 'mwscomponentdynamicconfig-getActiveConfigs';
+	private const ACTIVE_CONFIGS_CACHE_KEY = 'mwscomponentdynamicconfig-active';
+	/**
+	 * Global check key: touching it invalidates the cached active configs of all wikis,
+	 * as configs without `mwdc_wiki_id` apply to every wiki that shares the table
+	 */
+	private const ACTIVE_CONFIGS_CHECK_KEY = 'mwscomponentdynamicconfig-active-check';
+	private const CACHE_TTL = WANObjectCache::TTL_HOUR;
 
 	/** @var IConnectionProvider */
 	private $connectionProvider;
 
-	/** @var ObjectCacheFactory */
-	private $objectCacheFactory;
+	/** @var WANObjectCache */
+	private $wanCache;
 
 	/** @var LoggerInterface */
 	private $logger;
@@ -37,16 +43,16 @@ class DynamicConfigManager {
 
 	/**
 	 * @param IConnectionProvider $connectionProvider
-	 * @param ObjectCacheFactory $objectCacheFactory
+	 * @param WANObjectCache $wanCache
 	 * @param LoggerInterface $logger
 	 * @param IDynamicConfig[] $configs
 	 */
 	public function __construct(
-		IconnectionProvider $connectionProvider, ObjectCacheFactory $objectCacheFactory,
+		IconnectionProvider $connectionProvider, WANObjectCache $wanCache,
 		LoggerInterface $logger, array $configs
 	) {
 		$this->connectionProvider = $connectionProvider;
-		$this->objectCacheFactory = $objectCacheFactory;
+		$this->wanCache = $wanCache;
 		$this->logger = $logger;
 		foreach ( $configs as $config ) {
 			$this->configs[$config->getKey()] = $config;
@@ -75,11 +81,7 @@ class DynamicConfigManager {
 		$this->backup( $config, $dbw );
 		$this->store( $config, $serialized, $dbw );
 		$dbw->endAtomic( __METHOD__ );
-		// Purge only once the write is committed, otherwise a concurrent request
-		// could re-populate the cache with the old values in the meantime
-		$dbw->onTransactionCommitOrIdle( function () {
-			$this->purgeActiveConfigsCache();
-		}, __METHOD__ );
+		$this->purgeActiveConfigsCacheOnCommit( $dbw );
 
 		return true;
 	}
@@ -127,21 +129,24 @@ class DynamicConfigManager {
 	 * @return array [ mwdc_key => mwdc_serialized ]
 	 */
 	private function getActiveConfigs() {
-		$objectCache = $this->objectCacheFactory->getLocalServerInstance();
 		$fname = __METHOD__;
 
-		return $objectCache->getWithSetCallback(
-			$objectCache->makeKey( self::ACTIVE_CONFIGS_CACHE_KEY ),
-			$objectCache::TTL_SECOND,
-			function () use ( $fname ) {
+		return $this->wanCache->getWithSetCallback(
+			$this->wanCache->makeKey( self::ACTIVE_CONFIGS_CACHE_KEY ),
+			self::CACHE_TTL,
+			function ( $oldValue, &$ttl ) use ( $fname ) {
 				$data = [];
 				/** @var DBConnRef $dbr */
 				$dbr = $this->connectionProvider->getPrimaryDatabase();
+				// The schema checks only run on a cache miss. Do not cache the result of an
+				// incomplete schema, so the configs load as soon as `update.php` ran.
 				if ( !$dbr->tableExists( self::TABLE, $fname ) ) {
+					$ttl = WANObjectCache::TTL_UNCACHEABLE;
 					return $data;
 				}
 				if ( !$dbr->fieldExists( self::TABLE, 'mwdc_wiki_id', $fname ) ) {
 					$this->logger->error( 'Table ' . self::TABLE . ' does not have mwdc_wiki_id field' );
+					$ttl = WANObjectCache::TTL_UNCACHEABLE;
 					return $data;
 				}
 
@@ -164,7 +169,10 @@ class DynamicConfigManager {
 				}
 
 				return $data;
-			}
+			},
+			[
+				'checkKeys' => [ $this->wanCache->makeGlobalKey( self::ACTIVE_CONFIGS_CHECK_KEY ) ],
+			]
 		);
 	}
 
@@ -307,6 +315,7 @@ class DynamicConfigManager {
 			__METHOD__
 		);
 		$dbw->endAtomic( __METHOD__ );
+		$this->purgeActiveConfigsCacheOnCommit( $dbw );
 	}
 
 	/**
@@ -317,7 +326,7 @@ class DynamicConfigManager {
 	 */
 	public function clearConfig( string $key ): bool {
 		$dbw = $this->connectionProvider->getPrimaryDatabase();
-		return $dbw->delete(
+		$result = $dbw->delete(
 			self::TABLE,
 			[
 				'mwdc_key' => $key,
@@ -325,6 +334,9 @@ class DynamicConfigManager {
 			],
 			__METHOD__
 		);
+		$this->purgeActiveConfigsCacheOnCommit( $dbw );
+
+		return $result;
 	}
 
 	/**
@@ -429,10 +441,15 @@ class DynamicConfigManager {
 	}
 
 	/**
+	 * Invalidate the cached active configs of all wikis, once the write is committed. Otherwise
+	 * a concurrent request could re-populate the cache with the old values in the meantime.
+	 *
+	 * @param IDatabase $dbw
 	 * @return void
 	 */
-	private function purgeActiveConfigsCache() {
-		$objectCache = $this->objectCacheFactory->getLocalServerInstance();
-		$objectCache->delete( $objectCache->makeKey( self::ACTIVE_CONFIGS_CACHE_KEY ) );
+	private function purgeActiveConfigsCacheOnCommit( IDatabase $dbw ) {
+		$dbw->onTransactionCommitOrIdle( function () {
+			$this->wanCache->touchCheckKey( $this->wanCache->makeGlobalKey( self::ACTIVE_CONFIGS_CHECK_KEY ) );
+		}, __METHOD__ );
 	}
 }
