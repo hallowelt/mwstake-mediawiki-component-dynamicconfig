@@ -140,6 +140,14 @@ class DynamicConfigManager {
 				/** @var DBConnRef $dbr */
 				$dbr = $this->connectionProvider->getPrimaryDatabase();
 
+				// Maintenance scripts (e.g. `addSite.php`, `update.php`) may run before the
+				// schema update created the table. Querying it would log a DB error, which
+				// fails CI. Only checked on CLI to spare web requests the extra query.
+				if ( PHP_SAPI === 'cli' && !$dbr->tableExists( self::TABLE, $fname ) ) {
+					$ttl = WANObjectCache::TTL_UNCACHEABLE;
+					return $data;
+				}
+
 				try {
 					$res = $dbr->newSelectQueryBuilder()
 						->table( self::TABLE )
