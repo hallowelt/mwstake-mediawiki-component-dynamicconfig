@@ -200,8 +200,44 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 	 * @return void
 	 */
 	public function testLoadConfigsWhenTableDoesNotExist() {
+		// Tests run on CLI, where the table is checked before querying it
 		$connectionProviderMock = $this->getConnectionProviderMock( false );
+		$dbMock = $connectionProviderMock->getPrimaryDatabase();
+		$dbMock->expects( $this->exactly( 2 ) )->method( 'tableExists' );
+		$dbMock->expects( $this->never() )->method( 'newSelectQueryBuilder' );
 		$wanCache = $this->getWANObjectCache();
+
+		// The empty result must not be cached, so the table is checked again
+		foreach ( [ 1, 2 ] as $request ) {
+			$config = $this->getConfigMock();
+			$config->expects( $this->never() )->method( 'apply' );
+			$logger = $this->getLoggerMock();
+			$logger->expects( $this->never() )->method( 'warning' );
+			$manager = new DynamicConfigManager(
+				$connectionProviderMock, $wanCache, $logger, [ $config ]
+			);
+			$manager->loadConfigs();
+			$this->assertNull( $manager->retrieveRaw( $config ) );
+		}
+	}
+
+	/**
+	 * @covers \MWStake\MediaWiki\Component\DynamicConfig\DynamicConfigManager::loadConfigs
+	 * @return void
+	 */
+	public function testLoadConfigsWhenQueryFails() {
+		// Web requests skip the table check and rely on catching the DB error
+		$dbMock = $this->getMockBuilder( DBConnRef::class )
+			->disableOriginalConstructor()
+			->getMock();
+		$dbMock->method( 'tableExists' )->willReturn( true );
+		$dbMock->method( 'newSelectQueryBuilder' )->willThrowException(
+			new \RuntimeException( 'Base table or view not found' )
+		);
+		$connectionProviderMock = $this->getMockBuilder( IConnectionProvider::class )
+			->disableOriginalConstructor()
+			->getMock();
+		$connectionProviderMock->method( 'getPrimaryDatabase' )->willReturn( $dbMock );
 		$config = $this->getConfigMock();
 		$config->expects( $this->never() )->method( 'apply' );
 		$logger = $this->getLoggerMock();
@@ -211,7 +247,7 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 
 		$manager = new DynamicConfigManager(
 			$connectionProviderMock,
-			$wanCache,
+			$this->getWANObjectCache(),
 			$logger,
 			[ $config ]
 		);
