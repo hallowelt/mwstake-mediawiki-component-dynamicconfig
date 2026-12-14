@@ -402,12 +402,30 @@ class DynamicConfigManager {
 			[ 'GROUP BY' => 'mwdc_key' ]
 		);
 		if ( $rotationCheck && (int)$rotationCheck->backup_count > 2 ) {
-			// Abstraction function `delete` does not support ORDER BY and LIMIT
-			$sql = 'DELETE FROM ' . $dbw->tablePrefix() . self::TABLE .
-				' WHERE mwdc_key = ' . $dbw->addQuotes( $config->getKey() )
-				. ' AND mwdc_is_active = 0 ORDER BY mwdc_timestamp ASC LIMIT 1';
-			// Delete oldest backup
-			$dbw->query( $sql, __METHOD__ );
+			$oldestBackup = $dbw->selectRow(
+				self::TABLE,
+				[ 'mwdc_timestamp', 'mwdc_serialized' ],
+				$rotationCheckConds,
+				__METHOD__,
+				[
+					'ORDER BY' => 'mwdc_timestamp ASC',
+					'LIMIT' => 1,
+				]
+			);
+			if ( $oldestBackup ) {
+				$deleteConds = [
+					'mwdc_key' => $config->getKey(),
+					'mwdc_is_active' => 0,
+					'mwdc_timestamp' => $oldestBackup->mwdc_timestamp,
+					'mwdc_serialized' => $oldestBackup->mwdc_serialized,
+				];
+				if ( $config instanceof ILocalDynamicConfig ) {
+					$deleteConds['mwdc_wiki_id'] = $this->currentWikiId;
+				} else {
+					$deleteConds[] = 'mwdc_wiki_id IS NULL';
+				}
+				$dbw->delete( self::TABLE, $deleteConds, __METHOD__ );
+			}
 		}
 	}
 
