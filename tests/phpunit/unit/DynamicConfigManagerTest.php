@@ -13,6 +13,7 @@ use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\Rdbms\DBConnRef;
 use Wikimedia\Rdbms\FakeResultWrapper;
 use Wikimedia\Rdbms\IConnectionProvider;
+use Wikimedia\Rdbms\Platform\ISQLPlatform;
 use Wikimedia\Rdbms\SelectQueryBuilder;
 
 /**
@@ -138,7 +139,7 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 		$connectionProviderMock = $this->getConnectionProviderMock();
 		$dbMock = $connectionProviderMock->getPrimaryDatabase();
 		// Warm-up request, plus the one after the check key was created
-		$dbMock->newSelectQueryBuilder()->expects( $this->exactly( 2 ) )->method( 'fetchResultSet' );
+		$dbMock->expects( $this->exactly( 2 ) )->method( 'query' );
 		$wanCache = $this->getWANObjectCache();
 		$now = 1700000000.0;
 		$wanCache->setMockTime( $now );
@@ -170,7 +171,7 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 		} );
 		$dbMock->method( 'delete' )->willReturn( true );
 		// Two for the warm-up, one after the write
-		$dbMock->newSelectQueryBuilder()->expects( $this->exactly( 3 ) )->method( 'fetchResultSet' );
+		$dbMock->expects( $this->exactly( 3 ) )->method( 'query' );
 		$wanCache = $this->getWANObjectCache();
 		$now = 1700000000.0;
 		$wanCache->setMockTime( $now );
@@ -200,19 +201,19 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 	 * @return void
 	 */
 	public function testLoadConfigsWhenTableDoesNotExist() {
-		// Tests run on CLI, where the table is checked before querying it
 		$connectionProviderMock = $this->getConnectionProviderMock( false );
 		$dbMock = $connectionProviderMock->getPrimaryDatabase();
-		$dbMock->expects( $this->exactly( 2 ) )->method( 'tableExists' );
-		$dbMock->expects( $this->never() )->method( 'newSelectQueryBuilder' );
+		$dbMock->expects( $this->exactly( 2 ) )->method( 'query' );
 		$wanCache = $this->getWANObjectCache();
 
-		// The empty result must not be cached, so the table is checked again
+		// The empty result must not be cached, so the table is queried again
 		foreach ( [ 1, 2 ] as $request ) {
 			$config = $this->getConfigMock();
 			$config->expects( $this->never() )->method( 'apply' );
 			$logger = $this->getLoggerMock();
-			$logger->expects( $this->never() )->method( 'warning' );
+			$logger->expects( $this->once() )->method( 'warning' )->with(
+				$this->stringContains( 'DB error while fetching active configs:' )
+			);
 			$manager = new DynamicConfigManager(
 				$connectionProviderMock, $wanCache, $logger, [ $config ]
 			);
@@ -226,11 +227,10 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 	 * @return void
 	 */
 	public function testLoadConfigsWhenQueryFails() {
-		// Web requests skip the table check and rely on catching the DB error
+		// Errors that are not silenced are still caught
 		$dbMock = $this->getMockBuilder( DBConnRef::class )
 			->disableOriginalConstructor()
 			->getMock();
-		$dbMock->method( 'tableExists' )->willReturn( true );
 		$dbMock->method( 'newSelectQueryBuilder' )->willThrowException(
 			new \RuntimeException( 'Base table or view not found' )
 		);
@@ -317,15 +317,16 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 		$mock = $this->getMockBuilder( DBConnRef::class )
 			->disableOriginalConstructor()
 			->getMock();
-		$mock->method( 'tableExists' )->willReturn( $tableExists );
 		$mock->method( 'fieldExists' )->willReturn( true );
-		if ( $tableExists ) {
-			$mock->method( 'newSelectQueryBuilder' )->willReturn( $this->getSelectQueryBuilderMock() );
-		} else {
-			$mock->method( 'newSelectQueryBuilder' )->willThrowException(
-				new \RuntimeException( 'Base table or view not found' )
-			);
-		}
+		$mock->method( 'newSelectQueryBuilder' )->willReturn( $this->getSelectQueryBuilderMock() );
+		// With QUERY_SILENCE_ERRORS, a failing query returns false instead of throwing
+		$mock->method( 'query' )->with(
+			$this->anything(), $this->anything(), ISQLPlatform::QUERY_SILENCE_ERRORS
+		)->willReturnCallback( static function () use ( $tableExists ) {
+			return $tableExists ? new FakeResultWrapper( [
+				(object)[ 'mwdc_key' => 'config1', 'mwdc_serialized' => 'dummy', 'mwdc_wiki_id' => null ]
+			] ) : false;
+		} );
 
 		return $mock;
 	}
@@ -341,12 +342,7 @@ class DynamicConfigManagerTest extends MediaWikiUnitTestCase {
 		$mock->method( 'fields' )->willReturn( $mock );
 		$mock->method( 'where' )->willReturn( $mock );
 		$mock->method( 'caller' )->willReturn( $mock );
-
-		$fakeResultWrapperMock = new FakeResultWrapper( [
-			(object)[ 'mwdc_key' => 'config1', 'mwdc_serialized' => 'dummy', 'mwdc_wiki_id' => null ]
-		] );
-
-		$mock->method( 'fetchResultSet' )->willReturn( $fakeResultWrapperMock );
+		$mock->method( 'getSQL' )->willReturn( 'SELECT dummy' );
 
 		return $mock;
 	}
