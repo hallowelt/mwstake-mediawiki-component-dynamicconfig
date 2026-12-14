@@ -10,6 +10,7 @@ use Wikimedia\ObjectCache\WANObjectCache;
 use Wikimedia\Rdbms\DBConnRef;
 use Wikimedia\Rdbms\IconnectionProvider;
 use Wikimedia\Rdbms\IDatabase;
+use Wikimedia\Rdbms\Platform\ISQLPlatform;
 
 class DynamicConfigManager {
 	private const TABLE = 'mwstake_dynamic_config';
@@ -137,29 +138,29 @@ class DynamicConfigManager {
 			self::CACHE_TTL,
 			function ( $oldValue, &$ttl ) use ( $fname ) {
 				$data = [];
-				/** @var DBConnRef $dbr */
-				$dbr = $this->connectionProvider->getPrimaryDatabase();
-
-				// Maintenance scripts (e.g. `addSite.php`, `update.php`) may run before the
-				// schema update created the table. Querying it would log a DB error, which
-				// fails CI. Only checked on CLI to spare web requests the extra query.
-				if ( PHP_SAPI === 'cli' && !$dbr->tableExists( self::TABLE, $fname ) ) {
-					$ttl = WANObjectCache::TTL_UNCACHEABLE;
-					return $data;
-				}
+				/** @var DBConnRef $db */
+				$db = $this->connectionProvider->getPrimaryDatabase();
 
 				try {
-					$res = $dbr->newSelectQueryBuilder()
+					$sql = $db->newSelectQueryBuilder()
 						->table( self::TABLE )
 						->fields( [ 'mwdc_key', 'mwdc_serialized', 'mwdc_wiki_id' ] )
 						->where( [
 							'mwdc_is_active' => 1,
-							$dbr->makeList( [
+							$db->makeList( [
 								'mwdc_wiki_id' => $this->currentWikiId, 'mwdc_wiki_id IS NULL'
 							], LIST_OR )
 						] )
 						->caller( $fname )
-						->fetchResultSet();
+						->getSQL();
+					// Maintenance scripts (e.g. `addSite.php`, `update.php`) may run before the table
+					// exists. Silence the error, as a logged DB error fails CI.
+					$res = $db->query( $sql, $fname, ISQLPlatform::QUERY_SILENCE_ERRORS );
+					if ( $res === false ) {
+						$this->logger->warning( 'DB error while fetching active configs: ' . $db->lastError() );
+						$ttl = WANObjectCache::TTL_UNCACHEABLE;
+						return $data;
+					}
 
 					foreach ( $res as $row ) {
 						$data[] = [
